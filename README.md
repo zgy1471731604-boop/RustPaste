@@ -2,7 +2,7 @@
 
 Windows 桌面快捷输入工具。给常用文本绑定左 Win 组合键，在任意支持模拟键盘输入的窗口中直接输入。多条内容共用快捷键时，程序会在鼠标附近弹出选择菜单。
 
-**Windows x64 · Rust / Win32**　请在仓库的 Releases 页面下载 RustPaste.exe 和 SHA256SUMS.txt。
+**[下载 RustPaste.exe](https://github.com/zgy1471731604-boop/RustPaste/releases/latest/download/RustPaste.exe)** · [版本与校验文件](https://github.com/zgy1471731604-boop/RustPaste/releases) · Windows x64 · Rust / Win32
 
 ![RustPaste 管理界面，使用虚构示例](docs/preview.png)
 
