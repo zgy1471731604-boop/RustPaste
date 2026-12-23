@@ -226,7 +226,19 @@ extern "system" {
     fn SetForegroundWindow(h: H) -> i32;
     fn GetGUIThreadInfo(t: u32, g: *mut Gui) -> i32;
     fn GetCursorPos(p: *mut Point) -> i32;
-    fn LoadIconW(i: H, name: usize) -> H;
+    fn LoadImageW(i: H, name: usize, kind: u32, w: i32, h: i32, flags: u32) -> H;
+    fn GetSystemMetrics(id: i32) -> i32;
+    fn DrawIconEx(
+        dc: H,
+        x: i32,
+        y: i32,
+        icon: H,
+        w: i32,
+        h: i32,
+        step: u32,
+        brush: H,
+        flags: u32,
+    ) -> i32;
     fn MessageBoxW(h: H, s: *const u16, t: *const u16, f: u32) -> i32;
     fn CreatePopupMenu() -> H;
     fn AppendMenuW(h: H, f: u32, id: usize, s: *const u16) -> i32;
@@ -925,14 +937,18 @@ impl Canvas {
             self.text(self.r(x, y, w, t), s, size, bold, c, false)
         };
         b(0, 0, 438, 272, BG, BG, 0);
-        b(16, 12, 20, 18, BLUE, BLUE, 10);
-        self.text(
-            self.r(16, 12, 20, 18),
-            "\u{e000}\u{e765}",
-            10,
-            false,
-            WHITE,
-            true,
+        let logo = self.r(16, 12, 20, 18);
+        let size = (logo.2 - logo.0).min(logo.3 - logo.1);
+        DrawIconEx(
+            self.1,
+            logo.0,
+            logo.1,
+            SendMessageW(h, 0x7f, 1, 0),
+            size,
+            size,
+            0,
+            0,
+            3,
         );
         txt(42, 10, 69, 20, "RustPaste", 11, true, INK);
         txt(109, 12, 120, 18, "密码与快捷键", 7, false, SOFT);
@@ -1519,6 +1535,27 @@ unsafe fn run() -> Result<(), String> {
     }
     WINDOW.set(h);
     let ui = manager()?;
+    let large = LoadImageW(
+        module,
+        1,
+        1,
+        GetSystemMetrics(11),
+        GetSystemMetrics(12),
+        0x8000,
+    );
+    let small = LoadImageW(
+        module,
+        1,
+        1,
+        GetSystemMetrics(49),
+        GetSystemMetrics(50),
+        0x8000,
+    );
+    if large == 0 || small == 0 {
+        return Err("无法加载应用图标".into());
+    }
+    SendMessageW(ui, 0x80, 1, large);
+    SendMessageW(ui, 0x80, 0, small);
     let mut sel = None;
     form(ui, &doc, sel);
     let mut tray: Tray = zeroed();
@@ -1527,7 +1564,7 @@ unsafe fn run() -> Result<(), String> {
     tray.id = 1;
     tray.msg = MENU;
     tray.flags = 7;
-    tray.icon = LoadIconW(0, 32512);
+    tray.icon = small;
     let tip = wide("键贴 RustPaste · 点击管理快捷键");
     tray.tip[..tip.len()].copy_from_slice(&tip);
     if Shell_NotifyIconW(0, &mut tray) == 0 {
