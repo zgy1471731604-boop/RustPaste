@@ -1,0 +1,13 @@
+/target/
+*.ini
+*.INI
+*.exe
+*.pdb
+*.tmp
+*.bak
+*.log
+*.zip
+*.rar
+.env*
+/.idea/
+/.vscode/
