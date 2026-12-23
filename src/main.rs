@@ -347,7 +347,77 @@ fn events(s: &str) -> Vec<Input> {
     }
     v
 }
-unsafe fn choose(h: H, target: H, items: &[(u32, String, String)]) {
+extern "system" {
+    fn GlobalAlloc(flags: u32, size: usize) -> H;
+    fn GlobalLock(handle: H) -> *mut u8;
+    fn GlobalUnlock(handle: H) -> i32;
+    fn GlobalFree(handle: H) -> H;
+    fn OpenClipboard(owner: H) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn CloseClipboard() -> i32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn SetClipboardData(format: u32, handle: H) -> H;
+}
+unsafe fn copy_local(h: H, text: &str) -> bool {
+    with_clipboard_buffers(text, |entries| {
+        for _ in 0..10 {
+            if OpenClipboard(h) != 0 {
+                let mut ok = EmptyClipboard() != 0;
+                // Publish the privacy flags before the Unicode text.
+                for (format, handle) in entries {
+                    if !ok || SetClipboardData(*format, *handle) == 0 {
+                        ok = false;
+                        break;
+                    }
+                    *handle = 0; // Windows now owns the buffer.
+                }
+                return CloseClipboard() != 0 && ok;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        false
+    })
+}
+unsafe fn with_clipboard_buffers(
+    text: &str,
+    send: impl FnOnce(&mut [(u32, H); 3]) -> bool,
+) -> bool {
+    let cloud = RegisterClipboardFormatW(wide("CanUploadToCloudClipboard").as_ptr());
+    let history = RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr());
+    if cloud == 0 || history == 0 {
+        return false;
+    }
+    let data = wide(text);
+    // Prepare all movable buffers before touching the existing clipboard.
+    let mut entries = [(cloud, 0isize), (history, 0), (13, 0)];
+    let ok = (|| {
+        for (i, (_, handle)) in entries.iter_mut().enumerate() {
+            *handle = GlobalAlloc(0x42, if i == 2 { data.len() * 2 } else { 4 });
+            if *handle == 0 {
+                return false;
+            }
+            let p = GlobalLock(*handle);
+            if p.is_null() {
+                return false;
+            }
+            if i == 2 {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast(), data.len())
+            } else {
+                p.cast::<u32>().write(i as u32)
+            }
+            GlobalUnlock(*handle);
+        }
+        send(&mut entries)
+    })();
+    for (_, handle) in entries {
+        if handle != 0 {
+            GlobalFree(handle);
+        }
+    }
+    ok
+}
+const MODES: [&str; 3] = ["输入并复制", "仅输入", "仅复制"];
+unsafe fn choose(h: H, target: H, items: &[(u32, String, String)], mode: usize) {
     if target == 0 || target != GetForegroundWindow() {
         return;
     }
@@ -391,14 +461,24 @@ unsafe fn choose(h: H, target: H, items: &[(u32, String, String)]) {
         if HELD.get() == 0 && ![1, 2, 13, 16, 17, 18, 91, 92].iter().any(|&v| down(v)) {
             let mut d = [0; 8];
             GetLocalTime(&mut d);
-            let data = events(&expand(&items[i - 1].2, d));
+            let text = expand(&items[i - 1].2, d);
+            let data = events(&text);
             if focus() != old || GetForegroundWindow() != target {
                 return;
             }
-            if SendInput(data.len() as u32, data.as_ptr(), size_of::<Input>() as i32)
-                != data.len() as u32
+            if mode != 2
+                && SendInput(data.len() as u32, data.as_ptr(), size_of::<Input>() as i32)
+                    != data.len() as u32
             {
                 info("输入未完成，请检查目标窗口权限。");
+                return;
+            }
+            if mode != 1 && !copy_local(h, &text) {
+                info(if mode == 0 {
+                    "已输入，但写入剪贴板失败。"
+                } else {
+                    "写入剪贴板失败，请重试。"
+                });
             }
             return;
         }
@@ -1460,6 +1540,17 @@ unsafe fn run() -> Result<(), String> {
         return Err("无法启用快捷键".into());
     }
     let mut paused = false;
+    let prefs = std::env::current_exe()
+        .map_err(|_| "无法定位程序")?
+        .with_file_name("RustPaste.mode");
+    let mut mode = match fs::read_to_string(&prefs) {
+        Ok(s) => MODES
+            .iter()
+            .position(|v| *v == s.trim())
+            .ok_or("RustPaste.mode 输出模式无效")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => return Err("无法读取 RustPaste.mode".into()),
+    };
     ShowWindow(ui, 5);
     let mut msg: Msg = zeroed();
     loop {
@@ -1480,7 +1571,7 @@ unsafe fn run() -> Result<(), String> {
         } else if msg.hwnd == h && msg.msg == OPEN {
             if !paused && msg.l != ui {
                 if let Some(items) = doc.groups.get(&(msg.w as u32)) {
-                    choose(h, msg.l, items)
+                    choose(h, msg.l, items, mode)
                 }
             }
             BUSY.set(false);
@@ -1496,6 +1587,10 @@ unsafe fn run() -> Result<(), String> {
                         "暂停快捷键"
                     },
                     "重新加载配置",
+                    "",
+                    &format!("{}输入并复制", if mode == 0 { "✓ " } else { "　" }),
+                    &format!("{}仅输入", if mode == 1 { "✓ " } else { "　" }),
+                    &format!("{}仅复制", if mode == 2 { "✓ " } else { "　" }),
                     "",
                     "退出键贴",
                 ],
@@ -1514,7 +1609,15 @@ unsafe fn run() -> Result<(), String> {
                     }
                     Err(e) => info(&format!("{e}\n仍使用原配置。")),
                 },
-                5 if discard(ui, &doc, sel) => break,
+                id @ 5..=7 => {
+                    let next = id - 5;
+                    if fs::write(&prefs, MODES[next]).is_ok() {
+                        mode = next
+                    } else {
+                        info("无法保存输出模式，请检查程序目录写权限。")
+                    }
+                }
+                9 if discard(ui, &doc, sel) => break,
                 _ => (),
             }
             BUSY.set(false);
@@ -1570,6 +1673,39 @@ mod tests {
         assert!(v
             .chunks(2)
             .all(|p| p[0].flags == 4 && p[1].flags == 6 && p[0].scan == p[1].scan));
+    }
+    #[test]
+    fn clipboard_buffers() {
+        unsafe {
+            for day in [1, 23] {
+                let s = expand("测试🦀%YYYY%-%MM%-%DD%", [2026, 4, 0, day, 0, 0, 0, 0]);
+                assert!(with_clipboard_buffers(&s, |entries| {
+                    for (i, name) in ["CanUploadToCloudClipboard", "CanIncludeInClipboardHistory"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let (format, handle) = entries[i];
+                        assert_eq!(format, RegisterClipboardFormatW(wide(name).as_ptr()));
+                        let p = GlobalLock(handle);
+                        assert!(!p.is_null());
+                        assert_eq!(p.cast::<u32>().read(), i as u32);
+                        GlobalUnlock(handle);
+                    }
+                    let (format, handle) = entries[2];
+                    assert_eq!(format, 13);
+                    let p = GlobalLock(handle);
+                    assert!(!p.is_null());
+                    let expected = wide(&format!("测试🦀2026-04-{day:02}"));
+                    assert_eq!(
+                        std::slice::from_raw_parts(p.cast::<u16>(), expected.len()),
+                        expected
+                    );
+                    GlobalUnlock(handle);
+                    true
+                }));
+            }
+            assert!(!with_clipboard_buffers("test", |_| false));
+        }
     }
     #[test]
     fn isolated_menu() {
